@@ -1,0 +1,314 @@
+-- ============================================================
+-- ASCEND — AGENTIC AI LAYER
+-- 4 agents as Snowflake Stored Procedures (run manually via CALL)
+-- Set-based operations for performance at scale.
+-- ============================================================
+USE DATABASE ASCEND_DB;
+CREATE SCHEMA IF NOT EXISTS AGENTS;
+USE SCHEMA AGENTS;
+
+
+-- ============================================================
+-- AGENT 1: DISRUPTION DETECTION AGENT
+-- Scans Gold disruption mart on demand.
+-- Creates a record in AI_RECOMMENDATIONS when severity > threshold.
+-- ============================================================
+
+CREATE OR REPLACE PROCEDURE ASCEND_DB.AGENTS.RUN_DISRUPTION_DETECTION_AGENT()
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_count INTEGER;
+BEGIN
+    INSERT INTO ASCEND_DB.BRONZE.AI_RECOMMENDATIONS (
+        RECOMMENDATION_ID, DISRUPTION_ID, RECOMMENDATION_TYPE,
+        PRIORITY, STATUS, CONFIDENCE_SCORE, REASONING_SUMMARY,
+        CREATED_TS, EXPIRY_TS, AI_MODEL, MODEL_VERSION,
+        HUMAN_APPROVED, ACTION_PRIORITY, DISRUPTION_SEVERITY
+    )
+    SELECT
+        'REC-' || TO_VARCHAR(CURRENT_TIMESTAMP(), 'YYYYMMDDHH24MISS') || '-' || dd.DISRUPTION_ID,
+        dd.DISRUPTION_ID,
+        'DISRUPTION_RESPONSE',
+        CASE WHEN dd.RAG_STATUS = 'RED' THEN 'CRITICAL' ELSE 'HIGH' END,
+        'DETECTED',
+        dd.DISRUPTION_SEVERITY,
+        dd.CORTEX_SUMMARY,
+        CURRENT_TIMESTAMP(),
+        DATEADD(HOUR, 24, CURRENT_TIMESTAMP()),
+        'CORTEX/llama3.1-8b',
+        'V1',
+        FALSE,
+        CASE WHEN dd.RAG_STATUS = 'RED' THEN 1 ELSE 2 END,
+        dd.DISRUPTION_SEVERITY
+    FROM ASCEND_DB.GOLD.DISRUPTION_DASHBOARD dd
+    WHERE dd.RAG_STATUS IN ('RED', 'AMBER')
+      AND NOT EXISTS (
+          SELECT 1 FROM ASCEND_DB.BRONZE.AI_RECOMMENDATIONS ar
+          WHERE ar.DISRUPTION_ID = dd.DISRUPTION_ID
+            AND ar.STATUS IN ('PENDING', 'APPROVED', 'IN_PROGRESS', 'DETECTED', 'PENDING_APPROVAL', 'EXECUTED')
+      );
+
+    SELECT COUNT(*) INTO :v_count
+    FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+
+    RETURN 'Detection agent complete. New recommendations created: ' || v_count::VARCHAR;
+END;
+$$;
+
+
+-- ============================================================
+-- AGENT 2: DECISION & REASONING AGENT
+-- For each DETECTED recommendation, applies rule-based decision
+-- logic (replace with Cortex LLM call in production).
+-- ============================================================
+
+CREATE OR REPLACE PROCEDURE ASCEND_DB.AGENTS.RUN_DECISION_REASONING_AGENT()
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_count INTEGER;
+BEGIN
+    UPDATE ASCEND_DB.BRONZE.AI_RECOMMENDATIONS ar
+    SET
+        STATUS = CASE
+            WHEN s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5
+                THEN 'PENDING_APPROVAL'
+            WHEN de.ESTIMATED_DELAY_DAYS >= 3 AND ihf.DAYS_OF_SUPPLY < 10
+                THEN 'APPROVED'
+            WHEN de.ESTIMATED_DELAY_DAYS >= 7
+                THEN 'PENDING_APPROVAL'
+            ELSE 'APPROVED'
+        END,
+        REASONING_SUMMARY = CASE
+            WHEN s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5
+                THEN 'ACTION: SWITCH_SUPPLIER REASONING: Delay exceeds threshold and alternate supplier available. ESTIMATED_SAVINGS_USD: ' || COALESCE((de.FINANCIAL_IMPACT_USD * 0.3)::VARCHAR, '0') || ' DELAY_REDUCTION_DAYS: ' || COALESCE((de.ESTIMATED_DELAY_DAYS * 0.6)::VARCHAR, '0') || ' REQUIRES_APPROVAL: YES'
+            WHEN de.ESTIMATED_DELAY_DAYS >= 3 AND ihf.DAYS_OF_SUPPLY < 10
+                THEN 'ACTION: EXPEDITE_SHIPMENT REASONING: Inventory critically low with moderate delay. ESTIMATED_SAVINGS_USD: ' || COALESCE((de.FINANCIAL_IMPACT_USD * 0.2)::VARCHAR, '0') || ' DELAY_REDUCTION_DAYS: ' || COALESCE((de.ESTIMATED_DELAY_DAYS * 0.4)::VARCHAR, '0') || ' REQUIRES_APPROVAL: NO'
+            WHEN de.ESTIMATED_DELAY_DAYS >= 7
+                THEN 'ACTION: RESCHEDULE_PRODUCTION REASONING: Severe delay requires production reschedule. ESTIMATED_SAVINGS_USD: ' || COALESCE((de.FINANCIAL_IMPACT_USD * 0.15)::VARCHAR, '0') || ' DELAY_REDUCTION_DAYS: ' || COALESCE((de.ESTIMATED_DELAY_DAYS * 0.3)::VARCHAR, '0') || ' REQUIRES_APPROVAL: YES'
+            ELSE 'ACTION: MONITOR_ONLY REASONING: Disruption within acceptable thresholds. ESTIMATED_SAVINGS_USD: 0 DELAY_REDUCTION_DAYS: 0 REQUIRES_APPROVAL: NO'
+        END,
+        ESTIMATED_SAVINGS_USD = CASE
+            WHEN s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5 THEN COALESCE(de.FINANCIAL_IMPACT_USD * 0.3, 0)
+            WHEN de.ESTIMATED_DELAY_DAYS >= 3 AND ihf.DAYS_OF_SUPPLY < 10 THEN COALESCE(de.FINANCIAL_IMPACT_USD * 0.2, 0)
+            WHEN de.ESTIMATED_DELAY_DAYS >= 7 THEN COALESCE(de.FINANCIAL_IMPACT_USD * 0.15, 0)
+            ELSE 0
+        END,
+        ESTIMATED_DELAY_REDUCTION_DAYS = CASE
+            WHEN s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5 THEN COALESCE(de.ESTIMATED_DELAY_DAYS * 0.6, 0)
+            WHEN de.ESTIMATED_DELAY_DAYS >= 3 AND ihf.DAYS_OF_SUPPLY < 10 THEN COALESCE(de.ESTIMATED_DELAY_DAYS * 0.4, 0)
+            WHEN de.ESTIMATED_DELAY_DAYS >= 7 THEN COALESCE(de.ESTIMATED_DELAY_DAYS * 0.3, 0)
+            ELSE 0
+        END,
+        NET_BENEFIT_USD = CASE
+            WHEN s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5 THEN COALESCE(de.FINANCIAL_IMPACT_USD * 0.3, 0)
+            WHEN de.ESTIMATED_DELAY_DAYS >= 3 AND ihf.DAYS_OF_SUPPLY < 10 THEN COALESCE(de.FINANCIAL_IMPACT_USD * 0.2, 0)
+            WHEN de.ESTIMATED_DELAY_DAYS >= 7 THEN COALESCE(de.FINANCIAL_IMPACT_USD * 0.15, 0)
+            ELSE 0
+        END,
+        RECOMMENDED_SUPPLIER_ID = CASE
+            WHEN s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5 THEN s.ALTERNATE_SUPPLIER_ID
+            ELSE de.SUPPLIER_ID
+        END,
+        CURRENT_SUPPLIER_ID = de.SUPPLIER_ID,
+        MATERIAL_ID = de.MATERIAL_ID,
+        HUMAN_APPROVED = CASE
+            WHEN s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5 THEN FALSE
+            WHEN de.ESTIMATED_DELAY_DAYS >= 3 AND ihf.DAYS_OF_SUPPLY < 10 THEN TRUE
+            WHEN de.ESTIMATED_DELAY_DAYS >= 7 THEN FALSE
+            ELSE TRUE
+        END,
+        APPROVED_BY = CASE
+            WHEN (de.ESTIMATED_DELAY_DAYS >= 3 AND ihf.DAYS_OF_SUPPLY < 10) THEN 'CORTEX_AGENT'
+            WHEN NOT (s.ALTERNATE_SUPPLIER_ID IS NOT NULL AND de.ESTIMATED_DELAY_DAYS >= 5) AND NOT (de.ESTIMATED_DELAY_DAYS >= 7)
+                THEN 'CORTEX_AGENT'
+            ELSE NULL
+        END
+    FROM ASCEND_DB.BRONZE.DISRUPTION_EVENTS de
+    JOIN ASCEND_DB.BRONZE.SUPPLIERS s ON s.SUPPLIER_ID = de.SUPPLIER_ID
+    LEFT JOIN ASCEND_DB.FEATURES.INVENTORY_HEALTH_FEATURES ihf ON ihf.MATERIAL_ID = de.MATERIAL_ID
+    WHERE ar.DISRUPTION_ID = de.DISRUPTION_ID
+      AND ar.STATUS = 'DETECTED';
+
+    v_count := SQLROWCOUNT;
+    RETURN 'Decision agent complete. Recommendations processed: ' || v_count::VARCHAR;
+END;
+$$;
+
+
+-- ============================================================
+-- AGENT 3: AUTONOMOUS ACTION AGENT
+-- For APPROVED recommendations, creates action records and
+-- simulates SAP execution (writes to AUTONOMOUS_ACTIONS).
+-- ============================================================
+
+CREATE OR REPLACE PROCEDURE ASCEND_DB.AGENTS.RUN_AUTONOMOUS_ACTION_AGENT()
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_count INTEGER;
+BEGIN
+    INSERT INTO ASCEND_DB.BRONZE.AUTONOMOUS_ACTIONS (
+        ACTION_ID, RECOMMENDATION_ID, DISRUPTION_ID,
+        ACTION_TYPE, EXECUTION_STATUS,
+        SAP_MODULE, SAP_TRANSACTION, SAP_DOCUMENT_NO,
+        INITIATED_BY, APPROVAL_REQUIRED, APPROVAL_STATUS,
+        INITIATED_TS, EXECUTED_TS,
+        SUPPLIER_ID, MATERIAL_ID, PO_ID,
+        VALUE_IMPACTED_USD, DELAY_SAVED_DAYS,
+        ERROR_MESSAGE, PLANNER_NOTIFIED, DW_INSERT_TS
+    )
+    SELECT
+        'ACT-' || TO_VARCHAR(CURRENT_TIMESTAMP(), 'YYYYMMDDHH24MISS') || '-' || ar.RECOMMENDATION_ID,
+        ar.RECOMMENDATION_ID,
+        ar.DISRUPTION_ID,
+        CASE
+            WHEN ar.REASONING_SUMMARY ILIKE '%SWITCH_SUPPLIER%'     THEN 'CREATE_ALTERNATE_PO'
+            WHEN ar.REASONING_SUMMARY ILIKE '%EXPEDITE_SHIPMENT%'   THEN 'EXPEDITE_SHIPMENT'
+            WHEN ar.REASONING_SUMMARY ILIKE '%RESCHEDULE_PRODUCTION%' THEN 'RESCHEDULE_PRODUCTION'
+            ELSE 'NOTIFY_PLANNER'
+        END,
+        'EXECUTED',
+        CASE
+            WHEN ar.REASONING_SUMMARY ILIKE '%SWITCH_SUPPLIER%'     THEN 'MM'
+            WHEN ar.REASONING_SUMMARY ILIKE '%EXPEDITE_SHIPMENT%'   THEN 'LE'
+            WHEN ar.REASONING_SUMMARY ILIKE '%RESCHEDULE_PRODUCTION%' THEN 'PP'
+            ELSE 'BASIS'
+        END,
+        CASE
+            WHEN ar.REASONING_SUMMARY ILIKE '%SWITCH_SUPPLIER%'     THEN 'ME21N'
+            WHEN ar.REASONING_SUMMARY ILIKE '%EXPEDITE_SHIPMENT%'   THEN 'VL02N'
+            WHEN ar.REASONING_SUMMARY ILIKE '%RESCHEDULE_PRODUCTION%' THEN 'CO02'
+            ELSE 'SBWP'
+        END,
+        CONCAT('SAP-', TO_VARCHAR(CURRENT_TIMESTAMP(), 'YYYYMMDDHH24MISS')),
+        'CORTEX_AGENT',
+        FALSE,
+        'AUTO_APPROVED',
+        CURRENT_TIMESTAMP(),
+        CURRENT_TIMESTAMP(),
+        ar.RECOMMENDED_SUPPLIER_ID,
+        ar.MATERIAL_ID,
+        NULLIF(COALESCE(de.PO_ID, 'NONE'), 'NONE'),
+        ar.ESTIMATED_SAVINGS_USD,
+        ar.ESTIMATED_DELAY_REDUCTION_DAYS,
+        CONCAT('Executed action for recommendation ', ar.RECOMMENDATION_ID, ': Supplier ', COALESCE(ar.RECOMMENDED_SUPPLIER_ID, 'N/A')),
+        TRUE,
+        CURRENT_TIMESTAMP()
+    FROM ASCEND_DB.BRONZE.AI_RECOMMENDATIONS ar
+    JOIN ASCEND_DB.BRONZE.DISRUPTION_EVENTS de ON de.DISRUPTION_ID = ar.DISRUPTION_ID
+    WHERE ar.STATUS = 'APPROVED'
+      AND NOT EXISTS (
+          SELECT 1 FROM ASCEND_DB.BRONZE.AUTONOMOUS_ACTIONS aa
+          WHERE aa.RECOMMENDATION_ID = ar.RECOMMENDATION_ID
+      );
+
+    v_count := SQLROWCOUNT;
+
+    UPDATE ASCEND_DB.BRONZE.AI_RECOMMENDATIONS
+    SET STATUS = 'EXECUTED'
+    WHERE STATUS = 'APPROVED'
+      AND EXISTS (
+          SELECT 1 FROM ASCEND_DB.BRONZE.AUTONOMOUS_ACTIONS aa
+          WHERE aa.RECOMMENDATION_ID = ASCEND_DB.BRONZE.AI_RECOMMENDATIONS.RECOMMENDATION_ID
+      );
+
+    RETURN 'Action agent complete. Actions executed: ' || v_count::VARCHAR;
+END;
+$$;
+
+
+-- ============================================================
+-- AGENT 4: HUMAN-IN-LOOP APPROVAL AGENT
+-- For PENDING_APPROVAL recs, generates an executive-level
+-- approval summary and writes it to REROUTE_RECOMMENDATION.
+-- ============================================================
+
+CREATE OR REPLACE PROCEDURE ASCEND_DB.AGENTS.RUN_HUMAN_APPROVAL_AGENT()
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_count INTEGER;
+BEGIN
+    MERGE INTO ASCEND_DB.BRONZE.AI_RECOMMENDATIONS ar
+    USING (
+        SELECT
+            ar2.RECOMMENDATION_ID,
+            CONCAT(
+                'Situation: ', de.DISRUPTION_TYPE, ' affecting supplier ', COALESCE(s.SUPPLIER_NAME, 'unknown'),
+                '. Recommended action: Switch to ', COALESCE(s_alt.SUPPLIER_NAME, 'alternate supplier'),
+                '. Business case: Save $', COALESCE(ar2.ESTIMATED_SAVINGS_USD::VARCHAR, '0'),
+                ' and reduce delay by ', COALESCE(ar2.ESTIMATED_DELAY_REDUCTION_DAYS::VARCHAR, '0'), ' days.'
+            ) AS EXEC_SUMMARY
+        FROM ASCEND_DB.BRONZE.AI_RECOMMENDATIONS ar2
+        JOIN ASCEND_DB.BRONZE.DISRUPTION_EVENTS de ON de.DISRUPTION_ID = ar2.DISRUPTION_ID
+        JOIN ASCEND_DB.BRONZE.SUPPLIERS s ON s.SUPPLIER_ID = ar2.CURRENT_SUPPLIER_ID
+        LEFT JOIN ASCEND_DB.BRONZE.SUPPLIERS s_alt ON s_alt.SUPPLIER_ID = ar2.RECOMMENDED_SUPPLIER_ID
+        WHERE ar2.STATUS = 'PENDING_APPROVAL'
+          AND ar2.REROUTE_RECOMMENDATION IS NULL
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY ar2.RECOMMENDATION_ID ORDER BY ar2.CREATED_TS DESC) = 1
+    ) src
+    ON ar.RECOMMENDATION_ID = src.RECOMMENDATION_ID
+    WHEN MATCHED THEN UPDATE SET REROUTE_RECOMMENDATION = src.EXEC_SUMMARY;
+
+    v_count := SQLROWCOUNT;
+    RETURN 'Human approval agent complete. Briefs generated: ' || v_count::VARCHAR;
+END;
+$$;
+
+
+-- ============================================================
+-- MANUAL AGENT EXECUTION (replaces scheduled Tasks)
+-- Run agents in sequence: Detection -> Decision -> Action + Approval
+-- ============================================================
+
+CALL ASCEND_DB.AGENTS.RUN_DISRUPTION_DETECTION_AGENT();
+CALL ASCEND_DB.AGENTS.RUN_DECISION_REASONING_AGENT();
+CALL ASCEND_DB.AGENTS.RUN_AUTONOMOUS_ACTION_AGENT();
+CALL ASCEND_DB.AGENTS.RUN_HUMAN_APPROVAL_AGENT();
+
+
+-- ============================================================
+-- MANUAL APPROVAL PROCEDURE (called from Streamlit UI)
+-- When user clicks "Approve" or "Reject" in the UI
+-- ============================================================
+
+CREATE OR REPLACE PROCEDURE ASCEND_DB.AGENTS.APPROVE_RECOMMENDATION(
+    p_recommendation_id VARCHAR,
+    p_approver VARCHAR,
+    p_approved BOOLEAN
+)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+BEGIN
+    IF (p_approved) THEN
+        UPDATE ASCEND_DB.BRONZE.AI_RECOMMENDATIONS
+        SET STATUS         = 'APPROVED',
+            HUMAN_APPROVED = TRUE,
+            APPROVED_BY    = :p_approver
+        WHERE RECOMMENDATION_ID = :p_recommendation_id;
+        RETURN 'Recommendation ' || :p_recommendation_id || ' approved by ' || :p_approver;
+    ELSE    
+        UPDATE ASCEND_DB.BRONZE.AI_RECOMMENDATIONS
+        SET STATUS = 'REJECTED'
+        WHERE RECOMMENDATION_ID = :p_recommendation_id;
+        RETURN 'Recommendation ' || :p_recommendation_id || ' rejected.';
+    END IF;
+END;
+$$;

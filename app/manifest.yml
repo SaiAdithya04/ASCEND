@@ -1,0 +1,64 @@
+manifest_version: 1
+
+artifacts:
+  setup_script: setup.sql
+  readme: README.md
+  default_streamlit: core.ascend_dashboard
+
+privileges:
+  - CREATE WAREHOUSE:
+      description: "Optional — create a dedicated ASCEND compute warehouse"
+  - EXECUTE TASK:
+      description: "Required for scheduled pipeline refresh"
+  - EXECUTE MANAGED TASK:
+      description: "Required for managed task scheduling"
+
+references:
+  - consumer_warehouse:
+      label: "Compute Warehouse"
+      description: "Warehouse for ASCEND queries and ML inference"
+      privileges:
+        - USAGE
+        - OPERATE
+      object_type: WAREHOUSE
+      multi_valued: false
+      register_callback: config.register_warehouse_reference
+  - customer_suppliers:
+      label: "Suppliers / Vendors Table"
+      description: "Your supplier or vendor master table (names, countries, categories)"
+      privileges:
+        - SELECT
+      object_type: TABLE
+      multi_valued: false
+      register_callback: config.register_table_binding
+  - customer_shipments:
+      label: "Shipments / Purchase Orders Table"
+      description: "Your shipments or purchase orders table (dates, statuses, values)"
+      privileges:
+        - SELECT
+      object_type: TABLE
+      multi_valued: false
+      register_callback: config.register_table_binding
+  - customer_inventory:
+      label: "Inventory Table (Optional)"
+      description: "Your inventory or stock levels table (quantities, safety stock)"
+      privileges:
+        - SELECT
+      object_type: TABLE
+      multi_valued: false
+      register_callback: config.register_table_binding
+  - source_stage:
+      label: "Source Data Stage (Optional)"
+      description: "Stage containing CSV or Parquet supply chain data files"
+      privileges:
+        - READ
+      object_type: STAGE
+      multi_valued: false
+      register_callback: config.register_stage_reference
+
+configuration:
+  log_level: info
+  trace_level: off
+
+lifecycle_callbacks:
+  version_initializer: config.initialize_version
